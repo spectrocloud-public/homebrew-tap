@@ -1,0 +1,66 @@
+name: Test formula
+
+on:
+  pull_request:
+    paths:
+      - "Formula/**"
+      - ".github/scripts/**"
+      - ".github/workflows/**"
+  push:
+    branches: [main]
+    paths:
+      - "Formula/**"
+      - ".github/scripts/**"
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck .github/scripts/*.sh
+
+  formula:
+    # Linux only: the formula is macOS/arm64-only, so brew install/test can't run
+    # here. Installing and running the binary is done by hand on an Apple Silicon Mac.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ruby syntax and brew style
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          ruby -c Formula/palette.rb
+          brew style Formula/palette.rb
+
+      - name: Pinned binary exists, is Mach-O arm64, and matches sha256
+        run: |
+          url=$(sed -nE 's/^ *url "([^"]+)".*/\1/p' Formula/palette.rb)
+          want=$(sed -nE 's/^ *sha256 "([0-9a-f]{64})".*/\1/p' Formula/palette.rb)
+          [ -n "$url" ] && [ -n "$want" ] || { echo "::error::Could not read url/sha256 from the formula"; exit 1; }
+          echo "url:    $url"
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/palette" "$url"
+          kind=$(file -b "$RUNNER_TEMP/palette")
+          echo "binary: $kind"
+          grep -qE 'Mach-O 64-bit.*arm64' <<<"$kind" || { echo "::error::Not a macOS arm64 binary"; exit 1; }
+          got=$(sha256sum "$RUNNER_TEMP/palette" | cut -d' ' -f1)
+          echo "sha256: $got"
+          [ "$got" = "$want" ] || { echo "::error::sha256 mismatch: formula has $want, download is $got"; exit 1; }
+
+      - name: Check the pinned version is the newest published
+        id: fresh
+        run: bash .github/scripts/bump-palette.sh --detect
+
+      - name: Warn if the formula is behind
+        if: steps.fresh.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.fresh.outputs.version }}
+        run: echo "::warning::Palette CLI $VERSION is published; the Bump Palette CLI workflow will open a PR for it."
